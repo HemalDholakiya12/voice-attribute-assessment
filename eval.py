@@ -1,14 +1,14 @@
 """Evaluation harness for the caller gender inference pipeline (hybrid backend).
 
-Evaluates all audio clips under:
-  samples/male/           (ground truth: male, condition: clean)
-  samples/female/         (ground truth: female, condition: clean)
-  samples/noisy/male/     (ground truth: male, condition: noisy)
-  samples/noisy/female/   (ground truth: female, condition: noisy)
+Evaluates:
+  - Default mode: samples/{male, female, noisy/male, noisy/female}
+  - --multilingual: samples/multilingual/<lang>/{male, female}
+  - --all: both suites
 
 Usage:
   python eval.py
-  python eval.py --samples-dir samples --json
+  python eval.py --multilingual
+  python eval.py --all --json
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ AUDIO_EXTS = {".wav", ".mp3", ".webm", ".ogg", ".m4a", ".flac"}
 @dataclass
 class ClipResult:
     split: str
-    condition: str  # "clean" | "noisy"
+    condition: str  # "clean" | "noisy" | <lang>
     truth: str      # "male" | "female"
     filename: str
     prediction: str
@@ -53,7 +53,7 @@ class ClipResult:
         return self.prediction == self.truth
 
 
-def discover_clips(samples_dir: Path) -> list[tuple[str, str, str, Path]]:
+def discover_standard_clips(samples_dir: Path) -> list[tuple[str, str, str, Path]]:
     groups = [
         ("clean/male", "clean", "male", samples_dir / "male"),
         ("clean/female", "clean", "female", samples_dir / "female"),
@@ -67,6 +67,23 @@ def discover_clips(samples_dir: Path) -> list[tuple[str, str, str, Path]]:
         for p in sorted(folder.iterdir()):
             if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
                 items.append((split, cond, truth, p))
+    return items
+
+
+def discover_multilingual_clips(samples_dir: Path) -> list[tuple[str, str, str, Path]]:
+    multi_dir = samples_dir / "multilingual"
+    if not multi_dir.exists():
+        return []
+    items: list[tuple[str, str, str, Path]] = []
+    for lang_dir in sorted(p for p in multi_dir.iterdir() if p.is_dir()):
+        lang = lang_dir.name
+        for truth in ("male", "female"):
+            folder = lang_dir / truth
+            if not folder.exists():
+                continue
+            for p in sorted(folder.iterdir()):
+                if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+                    items.append((f"{lang}/{truth}", lang, truth, p))
     return items
 
 
@@ -105,6 +122,9 @@ def summarize_group(name: str, rows: list[ClipResult]) -> dict:
 
 def compute_calibration(rows: list[ClipResult]) -> tuple[list[dict], float]:
     known_rows = [r for r in rows if r.is_known]
+    if not known_rows:
+        return [], 0.0
+
     bins = [(0.58, 0.70), (0.70, 0.80), (0.80, 0.90), (0.90, 1.01)]
     table: list[dict] = []
     ece = 0.0
@@ -135,17 +155,19 @@ def compute_calibration(rows: list[ClipResult]) -> tuple[list[dict], float]:
     return table, round(ece, 4)
 
 
-def run_eval(samples_dir: Path) -> tuple[list[ClipResult], list[dict], list[dict], float]:
+def evaluate_clips(
+    samples_dir: Path,
+    clips: list[tuple[str, str, str, Path]],
+    group_by: str = "standard",
+) -> tuple[list[ClipResult], list[dict], list[dict], float]:
     if not predictor.backend.startswith("hybrid"):
         raise RuntimeError(f"Expected hybrid predictor backend, got {predictor.backend!r}")
 
-    clips = discover_clips(samples_dir)
     client = TestClient(app)
     results: list[ClipResult] = []
 
     for split, cond, truth, path in clips:
         raw = path.read_bytes()
-        # Measure SNR separately for diagnostic reporting
         wave, sr = load_audio(raw)
         metrics = analyze_audio_metrics(wave, sr)
 
@@ -169,21 +191,37 @@ def run_eval(samples_dir: Path) -> tuple[list[ClipResult], list[dict], list[dict
             )
         )
 
-    summaries = [
-        summarize_group("clean/male", [r for r in results if r.split == "clean/male"]),
-        summarize_group("clean/female", [r for r in results if r.split == "clean/female"]),
-        summarize_group("clean_all", [r for r in results if r.condition == "clean"]),
-        summarize_group("noisy/male", [r for r in results if r.split == "noisy/male"]),
-        summarize_group("noisy/female", [r for r in results if r.split == "noisy/female"]),
-        summarize_group("noisy_all", [r for r in results if r.condition == "noisy"]),
-        summarize_group("OVERALL", results),
-    ]
+    if group_by == "standard":
+        summaries = [
+            summarize_group("clean/male", [r for r in results if r.split == "clean/male"]),
+            summarize_group("clean/female", [r for r in results if r.split == "clean/female"]),
+            summarize_group("clean_all", [r for r in results if r.condition == "clean"]),
+            summarize_group("noisy/male", [r for r in results if r.split == "noisy/male"]),
+            summarize_group("noisy/female", [r for r in results if r.split == "noisy/female"]),
+            summarize_group("noisy_all", [r for r in results if r.condition == "noisy"]),
+            summarize_group("OVERALL", results),
+        ]
+    else:
+        langs = sorted({r.condition for r in results})
+        summaries = [summarize_group(lang, [r for r in results if r.condition == lang]) for lang in langs]
+        summaries.extend([
+            summarize_group("male_all", [r for r in results if r.truth == "male"]),
+            summarize_group("female_all", [r for r in results if r.truth == "female"]),
+            summarize_group("OVERALL", results),
+        ])
+
     cal_table, ece = compute_calibration(results)
     return results, summaries, cal_table, ece
 
 
-def print_report(results: list[ClipResult], summaries: list[dict], cal_table: list[dict], ece: float) -> None:
-    print(f"\n=== Gender Recognition Evaluation (backend={predictor.backend}, clips={len(results)}) ===\n")
+def print_report(
+    title: str,
+    results: list[ClipResult],
+    summaries: list[dict],
+    cal_table: list[dict],
+    ece: float,
+) -> None:
+    print(f"\n=== {title} (backend={predictor.backend}, clips={len(results)}) ===\n")
     hdr = (
         f"{'Group':14s} | {'N':>3s} | {'OK':>3s} | {'Err':>3s} | {'Unk':>3s} | "
         f"{'Cov%':>5s} | {'SelAcc%':>7s} | {'AllAcc%':>7s} | "
@@ -228,25 +266,33 @@ def print_report(results: list[ClipResult], summaries: list[dict], cal_table: li
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate hybrid gender recognition pipeline.")
     parser.add_argument("--samples-dir", type=Path, default=Path("samples"))
+    parser.add_argument("--multilingual", action="store_true", help="Evaluate samples/multilingual/ instead of standard set.")
+    parser.add_argument("--all", action="store_true", help="Evaluate both standard and multilingual sets.")
     parser.add_argument("--json", action="store_true", help="Output JSON report instead of text tables.")
     args = parser.parse_args()
 
-    results, summaries, cal_table, ece = run_eval(args.samples_dir)
+    runs: list[tuple[str, str, list[tuple[str, str, str, Path]]]] = []
+    if args.all or not args.multilingual:
+        runs.append(("Gender Recognition Evaluation", "standard", discover_standard_clips(args.samples_dir)))
+    if args.all or args.multilingual:
+        runs.append(("Multilingual Gender Recognition Evaluation", "multilingual", discover_multilingual_clips(args.samples_dir)))
+
+    payload = {"backend": predictor.backend, "suites": []}
+    for title, mode, clips in runs:
+        results, summaries, cal_table, ece = evaluate_clips(args.samples_dir, clips, group_by=mode)
+        if args.json:
+            payload["suites"].append({
+                "title": title,
+                "summaries": summaries,
+                "calibration": cal_table,
+                "ece": ece,
+                "clips": [asdict(r) for r in results],
+            })
+        else:
+            print_report(title, results, summaries, cal_table, ece)
+
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "backend": predictor.backend,
-                    "summaries": summaries,
-                    "calibration": cal_table,
-                    "ece": ece,
-                    "clips": [asdict(r) for r in results],
-                },
-                indent=2,
-            )
-        )
-    else:
-        print_report(results, summaries, cal_table, ece)
+        print(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":

@@ -103,6 +103,8 @@ def extract_acoustic_features(wave: np.ndarray, sr: int) -> AcousticFeatures:
 
     f0_estimates: list[float] = []
     w_len = frame_len - max_lag - 1
+    num_lags = max_lag - min_lag + 1
+    lag_slice = slice(min_lag, min_lag + num_lags)
 
     for idx in candidate_indices:
         frame = frames[idx].astype(np.float64)
@@ -111,33 +113,32 @@ def extract_acoustic_features(wave: np.ndarray, sr: int) -> AcousticFeatures:
         if base_energy < 1e-8:
             continue
 
-        # Normalized autocorrelation across lags [min_lag, max_lag]
-        best_corr = -1.0
-        best_lag = 0
-        corrs = np.empty(max_lag - min_lag + 1, dtype=np.float64)
-        for offset, lag in enumerate(range(min_lag, max_lag + 1)):
-            shifted = frame[lag : lag + w_len]
-            denom = np.sqrt(base_energy * float(np.dot(shifted, shifted)) + 1e-12)
-            corrs[offset] = float(np.dot(base, shifted)) / denom
+        # Vectorized normalized autocorrelation across lags [min_lag, max_lag] (releases GIL)
+        shifted_mat = np.lib.stride_tricks.sliding_window_view(frame, w_len)[lag_slice]
+        dots = shifted_mat @ base
+        shifted_energies = np.einsum("ij,ij->i", shifted_mat, shifted_mat)
+        corrs = dots / np.sqrt(base_energy * shifted_energies + 1e-12)
 
-        # Pick first prominent peak >= 0.88 * global max to avoid octave-halving errors
+        # Pick first prominent peak >= 0.90 * global max to avoid octave-halving errors
         max_corr = float(np.max(corrs))
         if max_corr < 0.58:
             continue
 
         peak_threshold = max(0.58, max_corr * 0.90)
-        for offset, val in enumerate(corrs):
-            is_local_peak = (
-                (offset == 0 or val >= corrs[offset - 1])
-                and (offset == len(corrs) - 1 or val >= corrs[offset + 1])
-            )
-            if is_local_peak and val >= peak_threshold:
-                best_corr = val
-                best_lag = min_lag + offset
-                break
+        is_peak = (corrs >= peak_threshold)
+        if num_lags >= 2:
+            is_peak[0] &= corrs[0] >= corrs[1]
+            is_peak[-1] &= corrs[-1] >= corrs[-2]
+        if num_lags >= 3:
+            is_peak[1:-1] &= (corrs[1:-1] >= corrs[:-2]) & (corrs[1:-1] >= corrs[2:])
 
-        if best_lag > 0 and best_corr >= 0.58:
-            f0_estimates.append(sr / float(best_lag))
+        peak_offsets = np.flatnonzero(is_peak)
+        if peak_offsets.size > 0:
+            best_offset = int(peak_offsets[0])
+            best_corr = float(corrs[best_offset])
+            best_lag = min_lag + best_offset
+            if best_lag > 0 and best_corr >= 0.58:
+                f0_estimates.append(sr / float(best_lag))
 
     voiced_ratio = len(f0_estimates) / max(1, len(candidate_indices))
     f0_median = float(np.median(f0_estimates)) if len(f0_estimates) >= 3 else 0.0

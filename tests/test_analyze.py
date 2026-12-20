@@ -147,3 +147,109 @@ def test_silero_vad_runs_once_per_request(monkeypatch):
     assert res.status_code == 200
     assert calls == 1
 
+
+def test_uploads_over_1mb_stay_in_memory_without_temp_files(monkeypatch):
+    import tempfile
+
+    def forbid_spool(*args, **kwargs):
+        raise AssertionError("SpooledTemporaryFile must not be created for uploads <= 15 MB")
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", forbid_spool)
+
+    # Create a >1 MB (~2.4 MB) valid WAV clip by tiling real speech audio
+    with open("samples/male/sample.wav", "rb") as fh:
+        wave_data, sr = load_audio(fh.read())
+    long_wave = np.tile(wave_data, 18)  # ~83s -> ~2.65 MB PCM WAV
+    big_wav = _make_wav_bytes(long_wave, sr)
+    assert len(big_wav) > 1024 * 1024
+
+    res = client.post("/analyze", files={"audio": ("big.wav", big_wav, "audio/wav")})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["audio_quality"] in {"good", "degraded"}
+    assert body["gender"]["prediction"] in {"male", "female"}
+
+
+def test_upload_over_15mb_rejected_without_disk_writes():
+    too_big = b"\x00" * (15 * 1024 * 1024 + 1024)
+    res = client.post("/analyze", files={"audio": ("huge.wav", too_big, "audio/wav")})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["audio_quality"] == "insufficient"
+    assert body["gender"]["prediction"] == "unknown"
+
+
+def test_processing_ms_excludes_upload_read_time():
+    import asyncio
+    import httpx
+
+    with open("samples/male/sample.wav", "rb") as fh:
+        wav_bytes = fh.read()
+
+    boundary = "testboundary123"
+    prefix = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="audio"; filename="sample.wav"\r\n'
+        f"Content-Type: audio/wav\r\n\r\n"
+    ).encode()
+    suffix = f"\r\n--{boundary}--\r\n".encode()
+    mid = len(wav_bytes) // 2
+
+    async def slow_body():
+        yield prefix + wav_bytes[:mid]
+        await asyncio.sleep(0.25)
+        yield wav_bytes[mid:] + suffix
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+            res = await ac.post(
+                "/analyze",
+                content=slow_body(),
+                headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+            )
+            return res
+
+    res = asyncio.run(run())
+    assert res.status_code == 200
+    body = res.json()
+    assert body["gender"]["prediction"] == "male"
+    assert body["processing_ms"] < 250
+
+
+def test_five_concurrent_analyze_requests():
+    import asyncio
+    import time
+    import httpx
+
+    samples = [
+        ("samples/male/sample.wav", "male"),
+        ("samples/female/female_us_clean.mp3", "female"),
+        ("samples/noisy/male/male_noisy_call.webm", "male"),
+        ("samples/noisy/female/female_noisy_degraded.wav", "female"),
+        ("samples/male/male_uk_clean.mp3", "male"),
+    ]
+    payloads = [(name, open(name, "rb").read(), expected) for name, expected in samples]
+
+    async def run():
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+            tasks = [
+                ac.post("/analyze", files={"audio": ("clip", data, "application/octet-stream")})
+                for _, data, _ in payloads
+            ]
+            responses = await asyncio.gather(*tasks)
+        wall_ms = int((time.perf_counter() - t0) * 1000)
+        return responses, wall_ms
+
+    responses, wall_ms = asyncio.run(run())
+    assert len(responses) == 5
+    for res, (_, _, expected) in zip(responses, payloads):
+        assert res.status_code == 200
+        body = res.json()
+        assert body["audio_quality"] in {"good", "degraded"}
+        assert body["gender"]["prediction"] == expected
+        assert body["processing_ms"] < 500
+    assert wall_ms < 1000
+
+
+

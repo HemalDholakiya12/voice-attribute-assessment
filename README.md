@@ -8,7 +8,7 @@ Real-time voice attribute inference service implementing **caller gender** (`mal
 
 ### 1. In-Memory Audio Ingestion, Silero VAD & Quality Assessment (`app/audio.py`)
 - **Format-agnostic decoding:** Uploaded bytes (WAV, MP3, WebM/Opus, OGG, M4A, etc.) are piped into `ffmpeg` via `stdin`/`stdout` (`-ac 1 -ar 16000 -f f32le`) with a 15 MB payload guard, 30s decode cap, and 5s timeout.
-- **Zero disk persistence (Privacy / PII):** Audio bytes are read into RAM once (`await audio.read()`), piped directly through `ffmpeg` in memory, analyzed, and garbage-collected at request completion. No temp files are ever created on disk.
+- **Zero disk persistence (Privacy / PII):** Instead of Starlette's `UploadFile` (which defaults to `SpooledTemporaryFile(max_size=1MB)` and spills uploads > 1 MB to disk), `POST /analyze` streams the `multipart/form-data` payload directly into an in-memory `bytearray` capped at `15 MB` via `python_multipart.MultipartParser`, pipes it through `ffmpeg` in RAM, and releases it when the request finishes. No temp files are ever created on disk.
 - **Neural VAD + Quality gating (`good | degraded | insufficient`):**
   - Uses **Silero VAD v5 ONNX** (`onnx-community/silero-vad`, ~2.2 MB) over 32 ms chunks to separate speech from background noise and compute empirical SNR (`75th-pct` speech power minus median non-speech noise power), active speech duration, RMS dBFS, and clipping ratio.
   - **`insufficient`** if duration `< 0.5s`, active speech `< 0.5s`, overall level `< -50 dBFS`, SNR `< 2.0 dB`, clipping `> 10%`, or decode fails — short-circuits inference and returns `"unknown"` (`confidence: 0.0`) without throwing HTTP 500.
