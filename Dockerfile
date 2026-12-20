@@ -1,12 +1,22 @@
 FROM python:3.12-slim
 
-# ffmpeg is handy for decoding browser/compressed audio; drop it if you don't need it.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+ENV HF_HOME=/app/.cache/huggingface
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+# Pre-fetch public ONNX weights (~18 MB total) at build time so startup is instant
+RUN python -c "from huggingface_hub import hf_hub_download; \
+    hf_hub_download('onnx-community/silero-vad', 'onnx/model.onnx'); \
+    hf_hub_download('Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8-v2', 'config.json'); \
+    hf_hub_download('Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8-v2', 'preprocessor_config.json'); \
+    hf_hub_download('Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8-v2', 'onnx/model_quantized.onnx')"
+
+ENV HF_HUB_OFFLINE=1
+
 COPY . .
 
 EXPOSE 8000

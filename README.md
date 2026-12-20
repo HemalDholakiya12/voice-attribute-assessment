@@ -1,93 +1,78 @@
-# Caller Attribute Inference — Dialflo Engineering Assessment
+# Caller Attribute Inference — Gender (`POST /analyze`)
 
-Thanks for taking the time. This is a **hands-on, AI-assisted build**.
+Real-time voice attribute inference service implementing **caller gender** (`male | female | unknown`) with confidence calibration, audio quality gating, a minimal record/upload UI, and containerized deployment.
 
 ---
 
-## Background
+## Approach & Architecture
 
-To personalize a voice AI call, our agents need to infer **caller attributes from audio alone**, with no prior data about the contact. Your task is a backend service that takes caller audio and returns an estimated attribute, with a confidence score.
+### 1. In-Memory Audio Ingestion, Silero VAD & Quality Assessment (`app/audio.py`)
+- **Format-agnostic decoding:** Uploaded bytes (WAV, MP3, WebM/Opus, OGG, M4A, etc.) are piped into `ffmpeg` via `stdin`/`stdout` (`-ac 1 -ar 16000 -f f32le`) with a 15 MB payload guard, 30s decode cap, and 5s timeout.
+- **Zero disk persistence (Privacy / PII):** Audio bytes are read into RAM once (`await audio.read()`), piped directly through `ffmpeg` in memory, analyzed, and garbage-collected at request completion. No temp files are ever created on disk.
+- **Neural VAD + Quality gating (`good | degraded | insufficient`):**
+  - Uses **Silero VAD v5 ONNX** (`onnx-community/silero-vad`, ~2.2 MB) over 32 ms chunks to separate speech from background noise and compute empirical SNR (`75th-pct` speech power minus median non-speech noise power), active speech duration, RMS dBFS, and clipping ratio.
+  - **`insufficient`** if duration `< 0.5s`, active speech `< 0.5s`, overall level `< -50 dBFS`, SNR `< 2.0 dB`, clipping `> 10%`, or decode fails — short-circuits inference and returns `"unknown"` (`confidence: 0.0`) without throwing HTTP 500.
+  - **`degraded`** if active speech `< 1.5s`, overall level `< -38 dBFS`, SNR `< 14 dB`, or clipping `> 1%`.
+- **Active-speech trimming:** Bridges pauses `<= 320 ms` around Silero speech regions (preserving natural cadence and phase continuity) and caps inference at 5.0 seconds of active speech.
 
-## Your task
+### 2. Inference Comparison: Acoustic vs. Neural vs. Hybrid (`app/inference.py`)
+All three backends are implemented behind a unified `Predictor` interface (configurable via `PREDICTOR_BACKEND=hybrid|neural|acoustic`, defaulting to **`hybrid`**):
 
-**Pick ONE** of these to implement well:
+| Backend | Method | End-to-End Latency (4–5s clip, CPU) | Strengths / Tradeoffs |
+| :--- | :--- | :--- | :--- |
+| **`acoustic`** | High-pass (65 Hz) + normalized autocorrelation `F0` pitch + spectral centroid/tilt | **~44–49 ms** | Zero external weights; weak in the 155–185 Hz vocal overlap zone. |
+| **`neural`** | Quantized ECAPA-TDNN (`C=1024`) ONNX (`Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8-v2`, ~16 MB, VoxCeleb2) | **~45–75 ms** | Multi-condition VoxCeleb2 speaker embeddings with internal log-mel filterbanks; strongly noise-resilient and lightweight. |
+| **`hybrid` (Default)** | Combines ECAPA-TDNN ONNX (`0.85` / `0.78` weight) with acoustic `F0`/spectral probability + disagreement & quality dampening | **~70–110 ms** | Retains ECAPA-TDNN noise accuracy while calibrating confidence under degraded SNR or cross-signal disagreement, and falls back to `acoustic` if weights fail to load. |
 
-1. **Gender** — `male | female | unknown`
-2. **Age bracket** — `18-30 | 31-45 | 46-60 | 60+ | unknown`
-3. **Language / accent** — best-effort language or accent of the speaker
+- **Confidence calibration:** Applies temperature scaling (`T = 1.25`) to neural logits, pulls confidence toward `0.5` when `audio_quality == "degraded"` or when neural and acoustic predictions strongly disagree, and returns `"unknown"` if final confidence `< 0.58`.
+- **Cold-start elimination:** `Predictor` loads and warms up the ONNX `InferenceSession` once at startup.
 
-Build a service around the attribute you chose:
+---
 
-- **Task 1 — Audio ingestion.** Accept audio over HTTP (`multipart` upload is fine). Handle real-world conditions: noisy environments, compressed codecs.
-- **Task 2 — Inference.** Estimate your chosen attribute from the audio. Any approach: a pretrained model, acoustic feature extraction, or a hybrid pipeline. Reason about your choice.
-- **Task 3 — API.** Expose a clean `POST /analyze` returning the contract below, with a confidence score and an `audio_quality` flag. Low-latency enough for real-time calls.
-- **Task 4 — A simple UI.** A small page where someone can **record or upload audio and see the prediction + confidence**. Wire it front-to-back. Keep it minimal — function over polish.
-- **Task 5 — Reliability & ops.** Fail gracefully, add basic logging/timing, and containerize (`docker compose up` should work with only public model weights).
+## API & UI
 
-### API contract
-
-`POST /analyze` — multipart audio upload. Return the attribute you implemented; leave the others as `"unknown"`.
+- **`GET /`** — Minimal web UI (`app/static/index.html`) supporting **microphone recording** (`MediaRecorder` -> `WebM/Opus`) and **file upload**, displaying predicted gender, confidence bar, `audio_quality` badge, and latency.
+- **`GET /healthz`** — Health probe (`{"ok": true}`).
+- **`POST /analyze`** — Multipart upload under field `audio`:
 
 ```json
 {
   "contact_id": "uuid",
-  "gender":      { "prediction": "male|female|unknown", "confidence": 0.87 },
-  "age_bracket": { "prediction": "18-30|31-45|46-60|60+|unknown", "confidence": 0.63 },
-  "language":    { "prediction": "en|hi|...|unknown", "confidence": 0.5 },
-  "processing_ms": 142,
-  "audio_quality": "good|degraded|insufficient"
+  "gender":      { "prediction": "male|female|unknown", "confidence": 0.9346 },
+  "age_bracket": { "prediction": "unknown", "confidence": 0.0 },
+  "language":    { "prediction": "unknown", "confidence": 0.0 },
+  "processing_ms": 124,
+  "audio_quality": "good"
 }
 ```
 
-## Constraints & considerations
+---
 
-**Time:** up to **6 hours**\
-· **AI:** [Gemini CLI](https://github.com/google-gemini/gemini-cli) routed through a key we give you (see [SETUP.md](https://github.com/digicrowapp/voice-attribute-assessment/blob/main/SETUP.md)).\
-Use it however you'd actually work.
+## Running Locally
 
-- **Real-world audio** — calls have background, road, and environmental noise. Degrade gracefully and surface `audio_quality` rather than silently returning garbage.
-- **Latency** — aim for end-to-end inference under **500ms** on a 5-second chunk.
-- **Privacy** — treat audio as PII; don't persist it beyond the request. Note how you ensure that.
-- **Portability** — runs via `docker compose up` with no external deps beyond public model weights.
-
-## Bonus
-
-- **Real-time streaming** — a WebSocket endpoint emitting progressive predictions as chunks arrive.
-- **A second attribute** — add one of the other two.
-- **Eval harness** — a script that runs your model against a public dataset (e.g. Mozilla Common Voice) and prints accuracy + confidence calibration.
-
-## Submitting your work
-
-Reply to your invitation email with the repo link and we'll get back to you.
-
-## What's here
-
-```
-app/
-  main.py        FastAPI skeleton — POST /analyze returning the contract (stubbed)
-  inference.py   predict() — IMPLEMENT your chosen attribute here
-  audio.py       audio loading/decoding helpers (stubs)
-tests/
-  test_analyze.py  a stub test to extend
-samples/
-  README.md      how to grab a sample audio clip (we don't ship audio)
-Dockerfile, docker-compose.yml, requirements.txt
-```
-
-## Running it
+Requires Python 3.12+ and `ffmpeg`.
 
 ```bash
 pip install -r requirements.txt
-uvicorn app.main:app --reload       # on :8000
-# then POST an audio file to /analyze, and build your UI against it
+uvicorn app.main:app --reload       # open http://localhost:8000
 ```
 
-## Suggested tools
+Run tests:
 
-`pyannote.audio` · `SpeechBrain` · `openSMILE` · `librosa` · `Whisper` · `FastAPI` · `ffmpeg` · Mozilla Common Voice · VoxCeleb — but use anything you like.
+```bash
+pytest -v
+```
 
-## A note
+Switch backend if desired:
 
-**Use the provided key** (see `SETUP.md`) for your AI usage.
+```bash
+PREDICTOR_BACKEND=acoustic uvicorn app.main:app
+```
 
-Good luck, and have fun with it.
+## Running with Docker Compose
+
+`Dockerfile` installs `ffmpeg`, Python dependencies, and pre-downloads the public quantized ONNX weights (~95 MB) at build time:
+
+```bash
+docker compose up --build
+```

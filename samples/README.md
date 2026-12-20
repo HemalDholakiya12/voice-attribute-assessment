@@ -1,19 +1,26 @@
-# Sample audio
+# Sample Audio & Evaluation Set
 
-We don't ship audio in the repo. Grab a short clip to test against:
+Organized into labeled folders for testing and evaluation (`eval.py`):
 
-- **Mozilla Common Voice** — https://commonvoice.mozilla.org/en/datasets (has speaker
-  age/gender labels, useful for sanity-checking and the bonus eval harness).
-- Or record yourself: a few seconds of speech, saved as `samples/sample.wav`.
+- `samples/male/` — 25 clean male speech clips (`WAV` / `MP3`)
+- `samples/female/` — 25 clean female speech clips (`MP3`)
+- `samples/noisy/male/` — 25 noisy male speech clips (`WAV` / `MP3` / `WebM`)
+- `samples/noisy/female/` — 25 noisy female speech clips (`WAV` / `MP3` / `WebM`)
 
-Quick ways to get a `sample.wav`:
+Quick ways to record or convert a clip:
 
 ```bash
 # from any audio/video file you have (needs ffmpeg):
-ffmpeg -i input.mp3 -ac 1 -ar 16000 samples/sample.wav
+ffmpeg -i input.mp3 -ac 1 -ar 16000 samples/male/sample.wav
 
 # or record 5 seconds from your mic (macOS, needs ffmpeg + avfoundation):
-ffmpeg -f avfoundation -i ":0" -t 5 -ac 1 -ar 16000 samples/sample.wav
+ffmpeg -f avfoundation -i ":0" -t 5 -ac 1 -ar 16000 samples/male/sample.wav
 ```
 
-The test in `tests/test_analyze.py` expects `samples/sample.wav`.
+Run the evaluation harness (using the `hybrid` backend):
+
+```bash
+python eval.py
+```
+
+The test suite in `tests/test_analyze.py` expects `samples/male/sample.wav`.
