@@ -33,7 +33,7 @@ from app.audio import (
     warmup_vad,
 )
 from app.inference import Predictor
-from app.models import AnalyzeResponse, Attribute
+from app.models import AnalyzeResponse, Attribute, LanguageAttribute
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logger.remove()
@@ -187,7 +187,7 @@ def _analyze_sync(
             {
                 "gender": Attribute(),
                 "age_bracket": Attribute(),
-                "language": Attribute(),
+                "language": LanguageAttribute(),
             },
             metrics,
             elapsed_ms,
@@ -197,12 +197,14 @@ def _analyze_sync(
     attrs = predictor.predict(wave, sr, quality=metrics.quality, speech=speech)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     logger.info(
-        "contact_id={} bytes={} backend={} gender={}({:.4f}) quality={} duration={}s active={}s snr={}dB rms={}dBFS processing_ms={}",
+        "contact_id={} bytes={} backend={} gender={}({:.4f}) language={}({:.4f}) quality={} duration={}s active={}s snr={}dB rms={}dBFS processing_ms={}",
         contact_id,
         len(raw),
         predictor.backend,
         attrs["gender"].prediction,
         attrs["gender"].confidence,
+        attrs["language"].prediction,
+        attrs["language"].confidence,
         metrics.quality,
         metrics.duration_sec,
         metrics.active_speech_sec,

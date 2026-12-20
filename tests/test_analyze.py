@@ -36,12 +36,13 @@ def test_ui_index_served():
     res = client.get("/")
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
-    assert "Caller Gender Inference" in res.text
+    assert "Caller Attribute Inference" in res.text
+    assert "Predicted Language" in res.text
 
 
 def test_analyze_returns_contract():
-    with open("samples/male/sample.wav", "rb") as fh:
-        res = client.post("/analyze", files={"audio": ("sample.wav", fh, "audio/wav")})
+    with open("samples/male/male_uk_clean.mp3", "rb") as fh:
+        res = client.post("/analyze", files={"audio": ("sample.mp3", fh, "audio/mpeg")})
     assert res.status_code == 200
     body = res.json()
     assert {"contact_id", "gender", "age_bracket", "language", "processing_ms", "audio_quality"} <= body.keys()
@@ -49,7 +50,9 @@ def test_analyze_returns_contract():
     assert body["gender"]["prediction"] in {"male", "female"}
     assert 0.58 <= body["gender"]["confidence"] <= 1.0
     assert body["age_bracket"]["prediction"] == "unknown"
-    assert body["language"]["prediction"] == "unknown"
+    assert body["language"]["prediction"] == "en"
+    assert body["language"]["name"] == "English"
+    assert 0.50 <= body["language"]["confidence"] <= 1.0
     assert body["processing_ms"] < 500
 
 
@@ -61,6 +64,8 @@ def test_analyze_empty_or_corrupt_returns_insufficient():
         assert body["audio_quality"] == "insufficient"
         assert body["gender"]["prediction"] == "unknown"
         assert body["gender"]["confidence"] == 0.0
+        assert body["language"]["prediction"] == "unknown"
+        assert body["language"]["name"] == "unknown"
 
 
 def test_analyze_silence_and_too_short_return_insufficient():
@@ -69,6 +74,7 @@ def test_analyze_silence_and_too_short_return_insufficient():
     assert res_sil.status_code == 200
     assert res_sil.json()["audio_quality"] == "insufficient"
     assert res_sil.json()["gender"]["prediction"] == "unknown"
+    assert res_sil.json()["language"]["prediction"] == "unknown"
 
     t_short = np.linspace(0, 0.2, int(TARGET_SR * 0.2), endpoint=False)
     short_tone = (0.3 * np.sin(2 * np.pi * 180 * t_short)).astype(np.float32)
@@ -76,6 +82,7 @@ def test_analyze_silence_and_too_short_return_insufficient():
     assert res_short.status_code == 200
     assert res_short.json()["audio_quality"] == "insufficient"
     assert res_short.json()["gender"]["prediction"] == "unknown"
+    assert res_short.json()["language"]["prediction"] == "unknown"
 
 
 def test_analyze_decodes_webm_opus():
@@ -116,7 +123,7 @@ def test_degraded_quality_reduces_confidence():
 
 
 def test_all_backends_predict_sample():
-    with open("samples/male/sample.wav", "rb") as fh:
+    with open("samples/male/male_uk_clean.mp3", "rb") as fh:
         wave_data, sr = load_audio(fh.read())
 
     for backend in ("acoustic", "neural", "hybrid"):
@@ -125,7 +132,8 @@ def test_all_backends_predict_sample():
         assert out["gender"].prediction in {"male", "female"}
         assert 0.58 <= out["gender"].confidence <= 1.0
         assert out["age_bracket"].prediction == "unknown"
-        assert out["language"].prediction == "unknown"
+        assert out["language"].prediction == "en"
+        assert out["language"].name == "English"
 
 
 def test_silero_vad_runs_once_per_request(monkeypatch):
@@ -250,6 +258,44 @@ def test_five_concurrent_analyze_requests():
         assert body["gender"]["prediction"] == expected
         assert body["processing_ms"] < 500
     assert wall_ms < 1000
+
+
+def test_multilingual_language_detection():
+    cases = [
+        ("samples/multilingual/hi/female/cv17_hi_test_11_female.mp3", "hi", "Hindi"),
+        ("samples/multilingual/fr/male/cv17_fr_test_19_male.mp3", "fr", "French"),
+        ("samples/multilingual/ja/female/cv17_ja_test_16_female.mp3", "ja", "Japanese"),
+    ]
+    for path, expected_code, expected_name in cases:
+        with open(path, "rb") as fh:
+            res = client.post("/analyze", files={"audio": ("clip.mp3", fh, "audio/mpeg")})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["language"]["prediction"] == expected_code
+        assert body["language"]["name"] == expected_name
+        assert body["language"]["confidence"] >= 0.50
+        assert body["processing_ms"] < 500
+
+
+def test_language_failure_keeps_gender_working(monkeypatch):
+    from app.main import predictor
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated language failure")
+
+    assert predictor._language_estimator is not None
+    monkeypatch.setattr(predictor._language_estimator, "predict_language", boom)
+
+    with open("samples/male/sample.wav", "rb") as fh:
+        res = client.post("/analyze", files={"audio": ("sample.wav", fh, "audio/wav")})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["gender"]["prediction"] == "male"
+    assert body["gender"]["confidence"] >= 0.85
+    assert body["language"]["prediction"] == "unknown"
+    assert body["language"]["name"] == "unknown"
+    assert body["language"]["confidence"] == 0.0
+
 
 
 

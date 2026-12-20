@@ -5,6 +5,7 @@ defaulting to "hybrid". Models are loaded and warmed once at startup.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from dataclasses import dataclass
@@ -15,7 +16,8 @@ from loguru import logger
 from scipy import signal
 
 from app.audio import extract_active_speech
-from app.models import Attribute
+from app.language import WhisperLanguageEstimator, get_language_estimator
+from app.models import Attribute, LanguageAttribute
 
 DEFAULT_MODEL_REPO = "Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8-v2"
 DEFAULT_ONNX_FILE = "onnx/model_quantized.onnx"
@@ -381,6 +383,31 @@ class Predictor:
         else:
             raise ValueError(f"Unsupported PREDICTOR_BACKEND: {requested!r}")
 
+        self._language_estimator: WhisperLanguageEstimator | None = None
+        if os.getenv("DISABLE_LANGUAGE_MODEL", "0") != "1":
+            try:
+                self._language_estimator = get_language_estimator()
+            except Exception as exc:
+                logger.warning("Language model load failed ({}); language will return unknown.", exc)
+        self._lang_pool = ThreadPoolExecutor(max_workers=4) if self._language_estimator is not None else None
+
+    def _predict_language_safe(
+        self,
+        wave: np.ndarray,
+        sr: int,
+        quality: str,
+        speech: np.ndarray | None,
+    ) -> LanguageAttribute:
+        if self._language_estimator is None:
+            return LanguageAttribute()
+        try:
+            return self._language_estimator.predict_language(
+                wave, sr, quality=quality, speech=speech
+            )
+        except Exception:
+            logger.exception("Language inference failed; returning unknown while keeping gender.")
+            return LanguageAttribute()
+
     def predict(
         self,
         wave: np.ndarray,
@@ -388,10 +415,19 @@ class Predictor:
         quality: str = "good",
         speech: np.ndarray | None = None,
     ) -> dict[str, Attribute]:
-        """Return attributes dict with 'gender' populated and others left as 'unknown'."""
-        gender_attr = self._estimator.predict_gender(wave, sr, quality=quality, speech=speech)
+        """Return attributes dict with 'gender' and 'language' populated ('age_bracket' unknown)."""
+        if self._language_estimator is not None and self._lang_pool is not None:
+            lang_future = self._lang_pool.submit(
+                self._predict_language_safe, wave, sr, quality, speech
+            )
+            gender_attr = self._estimator.predict_gender(wave, sr, quality=quality, speech=speech)
+            lang_attr = lang_future.result()
+        else:
+            gender_attr = self._estimator.predict_gender(wave, sr, quality=quality, speech=speech)
+            lang_attr = LanguageAttribute()
+
         return {
             "gender": gender_attr,
             "age_bracket": Attribute(),
-            "language": Attribute(),
+            "language": lang_attr,
         }

@@ -125,7 +125,7 @@
 <body>
   <div class="container">
     <div>
-      <h1>Caller Gender Inference</h1>
+      <h1>Caller Attribute Inference</h1>
       <p class="subtitle">Record from your microphone or upload an audio clip. Audio is processed in memory only.</p>
     </div>
 
@@ -155,13 +155,22 @@
           <div id="predGender" class="metric-value">—</div>
         </div>
         <div>
-          <div class="metric-label">Audio Quality</div>
-          <div style="margin-top: 0.3rem;"><span id="qualityBadge" class="badge">—</span></div>
-        </div>
-        <div>
-          <div class="metric-label">Confidence</div>
+          <div class="metric-label">Gender Confidence</div>
           <div id="predConf" class="metric-value" style="font-size: 1.15rem;">—</div>
           <div class="bar-track"><div id="confBar" class="bar-fill"></div></div>
+        </div>
+        <div>
+          <div class="metric-label">Predicted Language</div>
+          <div id="predLang" class="metric-value">—</div>
+        </div>
+        <div>
+          <div class="metric-label">Language Confidence</div>
+          <div id="langConf" class="metric-value" style="font-size: 1.15rem;">—</div>
+          <div class="bar-track"><div id="langBar" class="bar-fill"></div></div>
+        </div>
+        <div>
+          <div class="metric-label">Audio Quality</div>
+          <div style="margin-top: 0.3rem;"><span id="qualityBadge" class="badge">—</span></div>
         </div>
         <div>
           <div class="metric-label">Processing Time</div>
@@ -187,6 +196,9 @@
     const predGender = document.getElementById("predGender");
     const predConf = document.getElementById("predConf");
     const confBar = document.getElementById("confBar");
+    const predLang = document.getElementById("predLang");
+    const langConf = document.getElementById("langConf");
+    const langBar = document.getElementById("langBar");
     const qualityBadge = document.getElementById("qualityBadge");
     const procMs = document.getElementById("procMs");
     const rawJson = document.getElementById("rawJson");
@@ -227,6 +239,16 @@
       predConf.textContent = `${confPct.toFixed(1)}%`;
       confBar.style.width = `${Math.min(100, Math.max(0, confPct))}%`;
 
+      const language = data.language || { prediction: "unknown", name: "unknown", confidence: 0 };
+      const langPct = Math.round((language.confidence || 0) * 1000) / 10;
+      const langLabel = language.prediction === "unknown"
+        ? "Unknown"
+        : `${language.name || language.prediction} (${language.prediction})`;
+
+      predLang.textContent = langLabel;
+      langConf.textContent = `${langPct.toFixed(1)}%`;
+      langBar.style.width = `${Math.min(100, Math.max(0, langPct))}%`;
+
       const quality = data.audio_quality || "insufficient";
       qualityBadge.textContent = quality;
       qualityBadge.className = `badge ${quality}`;
@@ -247,7 +269,14 @@
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1,
+          },
+        });
         const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
           ? "audio/webm;codecs=opus"
           : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
